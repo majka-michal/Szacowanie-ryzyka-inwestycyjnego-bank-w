@@ -1,0 +1,1 @@
+# Szacowanie-ryzyka-inwestycyjnego-bank-w
