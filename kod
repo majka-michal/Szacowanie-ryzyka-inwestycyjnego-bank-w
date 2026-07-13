@@ -1,0 +1,291 @@
+""""
+================================================================================
+ROZDZIAŁ IV — SZACOWANIE RYZYKA INWESTYCYJNEGO (wersja skrócona, wyświetlana inline)
+================================================================================
+Wklej całość do JEDNEJ komórki Google Colab / Jupyter i uruchom.
+Brakujące biblioteki (arch, yfinance, statsmodels) doinstalują się AUTOMATYCZNIE.
+Wszystkie tabele wyświetlają się pod komórką, a każdy wykres jest dodatkowo
+zapisywany do pliku .png w bieżącym katalogu.
+================================================================================
+"""
+# ── automatyczna instalacja brakujących pakietów (zamiast !pip, które działa
+#    tylko jako pierwsza linia komórki Jupytera i psuje zwykły Python) ────────
+import importlib, subprocess, sys
+
+def _ensure(pkg, required=True):
+    try:
+        importlib.import_module(pkg); return True
+    except ImportError:
+        pass
+    print(f"Instaluję {pkg}...")
+    for extra in ([], ["--break-system-packages"]):   # druga próba dla PEP 668
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg, *extra],
+                           capture_output=True)
+        if r.returncode == 0:
+            return True
+    if required:
+        raise RuntimeError(f"Nie udało się zainstalować wymaganego pakietu: {pkg}")
+    print(f"  (pominięto {pkg} — użyję danych symulowanych)")
+    return False
+
+_ensure("statsmodels")
+_ensure("arch")
+_ensure("yfinance", required=False)   # opcjonalne: bez niego zadziała fallback
+
+import warnings; warnings.filterwarnings("ignore")
+import numpy as np, pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats
+from statsmodels.tsa.stattools import adfuller
+from statsmodels.stats.diagnostic import acorr_lm
+from arch import arch_model
+
+pd.set_option("display.width", 160)
+pd.set_option("display.float_format", lambda x: f"{x:,.4f}")
+
+# ── KONFIGURACJA ──────────────────────────────────────────────────────────
+TICKERS = ["PKO.WA","PEO.WA","SPL.WA","ING.WA","MBK.WA","BNP.WA","ALR.WA"]
+START, END = "2010-01-01", "2025-12-31"
+VAR_ALPHA, ES_ALPHA = 0.01, 0.025
+OOS_WINDOW = 250          # okno backtestingu (mniejsze = szybciej)
+ROLL_WINDOW = 250
+
+def show_and_save(fig, filename):
+    """Wyświetla wykres inline i zapisuje kopię do pliku .png."""
+    fig.savefig(filename, dpi=150, bbox_inches="tight", facecolor="white")
+    plt.show()
+    print(f"[zapisano: {filename}]")
+
+# ── DANE: yfinance, w razie braku -> symulacja GJR-GARCH-t ──────────────────
+def load_data():
+    try:
+        import yfinance as yf
+        raw = yf.download(TICKERS, start=START, end=END, auto_adjust=True, progress=False)
+        close = raw["Close"].reindex(columns=TICKERS)
+        if close.dropna(how="all").shape[0] >= 500:
+            r = np.log(close/close.shift(1)).mul(100).dropna(how="all")
+            print("Źródło danych: yfinance (rzeczywiste)")
+            return r, True
+    except Exception as e:
+        print("yfinance niedostępne:", e)
+    print("Źródło danych: SYMULACJA (fallback, brak dostępu do yfinance)")
+    idx = pd.bdate_range(START, END)
+    data = {}
+    for i, t in enumerate(TICKERS):
+        rr = np.random.default_rng(42+i)
+        z0 = rr.standard_t(6, len(idx)) * np.sqrt(4/6)
+        z = z0 - 0.13*(z0**2 - 1.0); z = (z-z.mean())/z.std()   # ujemna skośność
+        eps = np.zeros(len(idx)); s2 = np.ones(len(idx))*1.2
+        for k in range(1, len(idx)):
+            neg = 1.0 if eps[k-1] < 0 else 0.0
+            s2[k] = 0.03 + 0.07*eps[k-1]**2 + 0.09*neg*eps[k-1]**2 + 0.86*s2[k-1]  # efekt dźwigni
+            eps[k] = np.sqrt(s2[k])*z[k]
+        data[t] = eps + 0.02
+    return pd.DataFrame(data, index=idx), False
+
+returns, is_real = load_data()
+
+# ── walidacja: usuń banki z niewystarczającą liczbą obserwacji ──────────────
+# (np. spółki o krótszej historii notowań lub z lukami w danych źródłowych)
+MIN_OBS = ROLL_WINDOW + OOS_WINDOW + 50
+valid = [t for t in returns.columns if returns[t].dropna().shape[0] >= MIN_OBS]
+dropped = [t for t in returns.columns if t not in valid]
+if dropped:
+    print(f"UWAGA: pominięto banki ze zbyt krótką historią (< {MIN_OBS} obs.): {dropped}")
+returns = returns[valid]
+TICKERS = valid   # aktualizuj listę używaną w dalszej analizie
+
+print(f"Obserwacji: {returns.shape[0]} | Banki: {list(returns.columns)}\n")
+
+# ══════════════════════════════════════════════════════════════════════════
+# IV.1 — WSTĘPNA ANALIZA STATYSTYCZNA
+# ══════════════════════════════════════════════════════════════════════════
+print("="*70, "\nIV.1. WSTĘPNA ANALIZA STATYSTYCZNA\n" + "="*70)
+
+desc = pd.DataFrame({t: {
+    "N": returns[t].dropna().shape[0], "Średnia": returns[t].mean(),
+    "Odch.std": returns[t].std(), "Skośność": stats.skew(returns[t].dropna()),
+    "Kurtoza": stats.kurtosis(returns[t].dropna())
+} for t in TICKERS}).T
+print("\n— Statystyki opisowe —"); print(desc)
+
+diag = {}
+for t in TICKERS:
+    r = returns[t].dropna()
+    try:
+        jb_p = stats.jarque_bera(r)[1]
+        adf_p = adfuller(r)[1]
+        lm_p = acorr_lm(r - r.mean(), nlags=10)[1]
+        diag[t] = {"JB p": jb_p, "ADF p": adf_p, "ARCH-LM p": lm_p,
+                   "Normalność": "odrzucona" if jb_p<0.05 else "OK",
+                   "Efekt ARCH": "obecny" if lm_p<0.05 else "brak"}
+    except Exception as e:
+        print(f"  [{t}] pominięto test diagnostyczny: {e}")
+        diag[t] = {"JB p": np.nan, "ADF p": np.nan, "ARCH-LM p": np.nan,
+                   "Normalność": "b.d.", "Efekt ARCH": "b.d."}
+diag_df = pd.DataFrame(diag).T
+print("\n— Testy diagnostyczne (Jarque-Bera, ADF, ARCH-LM) —"); print(diag_df)
+
+fig, ax = plt.subplots(figsize=(11,4))
+for t in TICKERS: ax.plot(returns.index, returns[t], lw=0.4, alpha=0.7, label=t)
+ax.set_title("Dzienne stopy zwrotu banków WIG-Banki"); ax.legend(ncol=7, fontsize=7)
+plt.tight_layout(); show_and_save(fig, "01_stopy_zwrotu.png")
+
+fig, ax = plt.subplots(figsize=(8,4))
+r0 = returns[TICKERS[0]].dropna()
+ax.hist(r0, bins=60, density=True, alpha=0.6, label=TICKERS[0])
+x = np.linspace(r0.min(), r0.max(), 200)
+ax.plot(x, stats.norm.pdf(x, r0.mean(), r0.std()), 'r-', label="rozkład normalny")
+ax.set_title(f"Rozkład stóp zwrotu vs normalny — {TICKERS[0]}"); ax.legend()
+plt.tight_layout(); show_and_save(fig, "02_histogram.png")
+
+# ══════════════════════════════════════════════════════════════════════════
+# IV.2 — METODY PODSTAWOWE (HS, Delta-Normal)
+# ══════════════════════════════════════════════════════════════════════════
+print("\n" + "="*70, "\nIV.2. POMIAR RYZYKA METODAMI PODSTAWOWYMI\n" + "="*70)
+
+var_es = {}
+for t in TICKERS:
+    r = returns[t].dropna().to_numpy()
+    var_hs = -np.quantile(r, VAR_ALPHA)
+    es_hs = -np.mean(r[r <= np.quantile(r, ES_ALPHA)])
+    mu, sig = r.mean(), r.std()
+    var_dn = -(mu + sig*stats.norm.ppf(VAR_ALPHA))
+    es_dn = -(mu - sig*stats.norm.pdf(stats.norm.ppf(ES_ALPHA))/ES_ALPHA)
+    var_es[t] = {"VaR HS":var_hs, "VaR DN":var_dn, "ES HS":es_hs, "ES DN":es_dn,
+                 "Różnica HS-DN": var_hs-var_dn}
+var_df = pd.DataFrame(var_es).T
+print(var_df)
+
+fig, ax = plt.subplots(figsize=(9,4))
+x = np.arange(len(TICKERS)); w=0.2
+ax.bar(x-w, var_df["VaR HS"], w, label="VaR HS")
+ax.bar(x, var_df["VaR DN"], w, label="VaR DN")
+ax.bar(x+w, var_df["ES HS"], w, label="ES HS", alpha=0.6)
+ax.set_xticks(x); ax.set_xticklabels(TICKERS, rotation=30)
+ax.set_title("VaR 99% i ES 97,5% — HS vs Delta-Normal"); ax.legend()
+plt.tight_layout(); show_and_save(fig, "03_var_es.png")
+
+# ══════════════════════════════════════════════════════════════════════════
+# IV.3 — MODELE GARCH
+# ══════════════════════════════════════════════════════════════════════════
+print("\n" + "="*70, "\nIV.3. ESTYMACJA MODELI GARCH\n" + "="*70)
+
+def fit_garch(r, o=1):
+    m = arch_model(r, mean="Constant", vol="GARCH", p=1, o=o, q=1, dist="t")
+    return m.fit(disp="off", show_warning=False)
+
+garch_res = {}
+for t in TICKERS:
+    r = returns[t].dropna().to_numpy()
+    sym = fit_garch(r, o=0)   # GARCH symetryczny
+    gjr = fit_garch(r, o=1)   # GJR-GARCH (asymetryczny)
+    p = gjr.params
+    garch_res[t] = {
+        "alpha": p.get("alpha[1]"), "gamma": p.get("gamma[1]"), "beta": p.get("beta[1]"),
+        "nu": p.get("nu"), "AIC_GJR": gjr.aic, "AIC_sym": sym.aic,
+        "p(gamma)": gjr.pvalues.get("gamma[1]", np.nan),
+        "Lepszy": "GJR-GARCH" if gjr.aic < sym.aic else "GARCH",
+    }
+garch_df = pd.DataFrame(garch_res).T
+print(garch_df)
+print(f"\nModel GJR-GARCH lepszy (niższe AIC) dla: "
+      f"{(garch_df['Lepszy']=='GJR-GARCH').sum()}/{len(TICKERS)} banków")
+print(f"Parametr γ istotny (p<0,05) dla: {(garch_df['p(gamma)']<0.05).sum()}/{len(TICKERS)} banków")
+
+# wykres warunkowej zmienności (GJR-GARCH) dla wszystkich banków
+fig, ax = plt.subplots(figsize=(11,4))
+for t in TICKERS:
+    r = returns[t].dropna()
+    res = fit_garch(r.to_numpy(), o=1)
+    ax.plot(r.index, res.conditional_volatility, lw=0.6, label=t)
+ax.set_title("Warunkowa zmienność w czasie — model GJR-GARCH"); ax.legend(ncol=7, fontsize=7)
+plt.tight_layout(); show_and_save(fig, "04_zmiennosc_warunkowa.png")
+
+# ══════════════════════════════════════════════════════════════════════════
+# IV.4 — BACKTESTING: STATYCZNE vs DYNAMICZNE
+# ══════════════════════════════════════════════════════════════════════════
+print("\n" + "="*70, "\nIV.4. PORÓWNANIE: RYZYKO STATYCZNE vs DYNAMICZNE\n" + "="*70)
+
+def backtest_hs_dn(r, method, oos):
+    n = len(r); start = n - oos
+    vp = np.empty(oos)
+    for i in range(oos):
+        win = r[start+i-ROLL_WINDOW:start+i]
+        if method=="HS": vp[i] = -np.quantile(win, VAR_ALPHA)
+        else:
+            mu, sig = win.mean(), win.std()
+            vp[i] = -(mu + sig*stats.norm.ppf(VAR_ALPHA))
+    return vp, r[start:]
+
+def backtest_garch(r, oos, reestim=50):
+    n = len(r); start = n - oos
+    vp = np.empty(oos); params=None; nu=mu=None
+    for i in range(oos):
+        t_idx = start+i
+        if i % reestim == 0:
+            res = fit_garch(r[:t_idx], o=1)
+            params = res.params; nu = params.get("nu",8); mu = params.get("mu",0)
+        fc = arch_model(r[:t_idx], mean="Constant", vol="GARCH", p=1,o=1,q=1, dist="t")\
+             .fix(params).forecast(horizon=1, reindex=False)
+        sigma = np.sqrt(fc.variance.values[-1,0])
+        scale = np.sqrt((nu-2)/nu)
+        vp[i] = -(mu + sigma*scale*stats.t.ppf(VAR_ALPHA, nu))
+    return vp, r[start:]
+
+def kupiec(vp, realized, alpha=VAR_ALPHA):
+    viol = (realized < -vp).astype(int)
+    n=len(viol); x=int(viol.sum()); pi=x/n
+    if x==0: lr=-2*n*np.log(1-alpha)
+    elif x==n: lr=-2*n*np.log(alpha)
+    else: lr=-2*((n-x)*np.log(1-alpha)+x*np.log(alpha)-(n-x)*np.log(1-pi)-x*np.log(pi))
+    p = 1-stats.chi2.cdf(lr, df=1)
+    return x, round(100*pi,2), round(p,4)
+
+summary = []
+for t in TICKERS:
+    r = returns[t].dropna().to_numpy()
+    for m in ["HS","DN"]:
+        vp, rl = backtest_hs_dn(r, m, OOS_WINDOW)
+        x, freq, p = kupiec(vp, rl)
+        summary.append({"Ticker":t,"Metoda":m,"Naruszenia":x,"Częstość[%]":freq,"Kupiec p":p})
+    vp, rl = backtest_garch(r, OOS_WINDOW)
+    x, freq, p = kupiec(vp, rl)
+    summary.append({"Ticker":t,"Metoda":"GJR-GARCH","Naruszenia":x,"Częstość[%]":freq,"Kupiec p":p})
+
+bt_df = pd.DataFrame(summary)
+print(bt_df.to_string(index=False))
+
+agg = bt_df.groupby("Metoda")["Częstość[%]"].mean()
+print(f"\nŚrednia częstość naruszeń (oczekiwana: 1,00%):\n{agg}")
+
+fig, ax = plt.subplots(figsize=(9,4))
+for m, c in [("HS","C0"),("DN","C1"),("GJR-GARCH","C2")]:
+    sub = bt_df[bt_df["Metoda"]==m].set_index("Ticker")["Częstość[%]"]
+    ax.bar(np.arange(len(TICKERS)) + (["HS","DN","GJR-GARCH"].index(m)-1)*0.25,
+           sub.reindex(TICKERS), 0.25, label=m, color=c)
+ax.axhline(1.0, color="red", ls="--", label="oczekiwane 1%")
+ax.set_xticks(range(len(TICKERS))); ax.set_xticklabels(TICKERS, rotation=30)
+ax.set_title("Częstość naruszeń VaR 99%"); ax.legend()
+plt.tight_layout(); show_and_save(fig, "05_czestosc_naruszen.png")
+
+# ══════════════════════════════════════════════════════════════════════════
+# WERYFIKACJA HIPOTEZ
+# ══════════════════════════════════════════════════════════════════════════
+print("\n" + "="*70, "\nWERYFIKACJA HIPOTEZ\n" + "="*70)
+
+valid_diag = diag_df[diag_df["Normalność"] != "b.d."]
+h1 = ((desc["Kurtoza"]>0).all()
+      and (valid_diag["Normalność"]=="odrzucona").all()
+      and (valid_diag["Efekt ARCH"]=="obecny").all())
+h2 = bt_df[bt_df["Metoda"].isin(["HS","DN"])]["Częstość[%]"].mean() > 1.0
+h3 = (garch_df["Lepszy"]=="GJR-GARCH").sum() > len(TICKERS)/2
+cls_freq = bt_df[bt_df["Metoda"].isin(["HS","DN"])]["Częstość[%]"].mean()
+dyn_freq = bt_df[bt_df["Metoda"]=="GJR-GARCH"]["Częstość[%]"].mean()
+h4 = abs(dyn_freq-1.0) < abs(cls_freq-1.0)
+
+for name, ok in [("H1 (leptokurtoza/ARCH)",h1), ("H2 (niedoszacowanie klasyczne)",h2),
+                  ("H3 (przewaga GJR-GARCH)",h3), ("H4 (lepsza kalibracja dynamiczna)",h4)]:
+    print(f"  {name}: {'POTWIERDZONA' if ok else 'NIEPOTWIERDZONA'}")
+
+print("\nGotowe. Wykresy zapisane jako pliki 01–05 *.png w bieżącym katalogu.")
